@@ -241,13 +241,18 @@ class AgentRunManager:
 
             def _veliq_race() -> None:
                 if self.veliq.is_available():
-                    res = self.veliq.request_approval(title=title, command=detail, tool_name=tool, timeout_secs=90)
+                    res = self.veliq.request_approval(
+                        title=title, command=detail, tool_name=tool, timeout_secs=90, approval_id=aid
+                    )
                     if res is not None:
                         waiter.resolve(res, "veliq")
 
             threading.Thread(target=_veliq_race, daemon=True).start()
             try:
-                return waiter.wait(timeout_s=95.0, cancel_event=cancel_ev)
+                approved, src = waiter.wait(timeout_s=95.0, cancel_event=cancel_ev)
+                if src != "veliq":
+                    self.veliq.cancel_approval(approval_id=aid, reason=f"resolved_{src}")
+                return approved, src
             finally:
                 with self._lock:
                     self._approvals.pop(aid, None)

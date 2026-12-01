@@ -884,6 +884,7 @@ class TestPicoStudioSuite(unittest.TestCase):
 
     def test_14_v0120_detached_runs_approvals_fuzzy_edit_and_ctrlk_safety(self) -> None:
         """v0.12.0: fuzzy edit, JSON/XML fallback parser, PS backtick guard, Ctrl+K window safety, detached runs & UI approval."""
+        import os
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         from picostudio.agent import (
             _extract_fallback_tool_calls,
@@ -1022,6 +1023,8 @@ class TestPicoStudioSuite(unittest.TestCase):
             arb.coding_model = "mock-coder"
             term = TerminalManager(root)
             cstore = ChatSessionStore(pathlib.Path(td) / "_chats")
+            prev_vb = os.environ.get("VELIQ_BRIDGE")
+            os.environ["VELIQ_BRIDGE"] = "0"
             ide_srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(arb, ws, term, chat_store=cstore, csrf_token="t12"))
             ide_srv.daemon_threads = True
             threading.Thread(target=ide_srv.serve_forever, daemon=True).start()
@@ -1110,6 +1113,10 @@ class TestPicoStudioSuite(unittest.TestCase):
                 self.assertEqual(saved["messages"][-1]["role"], "assistant")
                 self.assertIn("APPROVED_OK", saved["messages"][-1]["content"])
             finally:
+                if prev_vb is None:
+                    os.environ.pop("VELIQ_BRIDGE", None)
+                else:
+                    os.environ["VELIQ_BRIDGE"] = prev_vb
                 term.stop_all()
                 ide_srv.shutdown()
                 ide_srv.server_close()
