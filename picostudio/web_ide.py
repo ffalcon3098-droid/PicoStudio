@@ -15,6 +15,7 @@ from __future__ import annotations
 import difflib
 import json
 import mimetypes
+import os
 import pathlib
 import re
 import secrets
@@ -32,6 +33,7 @@ from picostudio.agent import run_agent_stream
 from picostudio.arbiter import GPUArbiter, load_config
 from picostudio.sessions import ChatSessionStore
 from picostudio.terminal import TerminalManager, TerminalSession
+from picostudio.veliq_bridge import VeliqBridge
 from picostudio.workspace import Workspace
 
 STATIC_DIR = pathlib.Path(__file__).resolve().parent / "static"
@@ -53,6 +55,283 @@ def _strip_code_fence(txt: str) -> str:
     return m_blk.group(1).rstrip("\r\n") if m_blk else txt
 
 
+class _ApprovalWaiter:
+    """Thread-safe one-shot gate raced between PicoStudio UI and VELIQ Dock."""
+
+    def __init__(self, approval_id: str, tool: str, title: str, command: str) -> None:
+        self.id = approval_id
+        self.tool = tool
+        self.title = title
+        self.command = command
+        self._ev = threading.Event()
+        self._lock = threading.Lock()
+        self.approved: bool = False
+        self.source: str = "timeout"
+
+    def resolve(self, approved: bool, source: str = "ui") -> bool:
+        with self._lock:
+            if self._ev.is_set():
+                return False
+            self.approved = bool(approved)
+            self.source = source
+            self._ev.set()
+            return True
+
+    def wait(self, timeout_s: float = 95.0, cancel_event: threading.Event | None = None) -> tuple[bool, str]:
+        deadline = time.monotonic() + timeout_s
+        while not self._ev.is_set():
+            if cancel_event is not None and cancel_event.is_set():
+                self.resolve(False, "cancelled")
+                break
+            if time.monotonic() >= deadline:
+                self.resolve(False, "timeout")
+                break
+            self._ev.wait(timeout=0.15)
+        return self.approved, self.source
+
+
+class AgentRun:
+    """Detached background agent execution with ordered replayable SSE event log."""
+
+    def __init__(
+        self,
+        run_id: str,
+        workspace_root: str,
+        session_id: str | None,
+        messages: list[dict[str, Any]],
+        mode: str,
+    ) -> None:
+        self.id = run_id
+        self.workspace_root = workspace_root
+        self.session_id = session_id
+        self.base_messages = list(messages)
+        self.mode = mode
+        self.cancel_event = threading.Event()
+        self.cond = threading.Condition()
+        self.events: list[tuple[int, dict[str, Any]]] = []
+        self.seq = 0
+        self.status = "running"  # running | done | error | cancelled
+        self.created_at = time.time()
+        self.finished_at: float | None = None
+        self.full_text = ""
+        self.card_events: list[dict[str, Any]] = []
+        self.pending_approval: dict[str, Any] | None = None
+
+    def append(self, ev: dict[str, Any]) -> None:
+        with self.cond:
+            self.seq += 1
+            ev_with_seq = {**ev, "_seq": self.seq, "_run_id": self.id}
+            self.events.append((self.seq, ev_with_seq))
+            if len(self.events) > 4000:
+                self.events = self.events[-4000:]
+            etype = ev.get("type")
+            if etype == "delta":
+                self.full_text += str(ev.get("content") or "")
+            elif etype == "done" and ev.get("full_text"):
+                self.full_text = str(ev.get("full_text") or self.full_text)
+            elif etype in ("tool", "tool_result", "file_changed", "verify", "turn_checkpoint", "plan_ready"):
+                # Keep compact metadata for persisted session history
+                compact = {k: v for k, v in ev.items() if k != "diff"}
+                if "diff" in ev and isinstance(ev["diff"], str):
+                    compact["diff"] = ev["diff"][:1800]
+                self.card_events.append(compact)
+            elif etype == "approval_required":
+                self.pending_approval = {
+                    "approval_id": ev.get("approval_id"),
+                    "tool": ev.get("tool"),
+                    "title": ev.get("title"),
+                    "command": ev.get("command"),
+                }
+            elif etype == "approval_resolved":
+                self.pending_approval = None
+            self.cond.notify_all()
+
+    def finish(self, status: str) -> None:
+        with self.cond:
+            self.status = status
+            self.finished_at = time.time()
+            self.pending_approval = None
+            self.cond.notify_all()
+
+    def snapshot(self) -> dict[str, Any]:
+        with self.cond:
+            return {
+                "run_id": self.id,
+                "workspace": self.workspace_root,
+                "session_id": self.session_id,
+                "mode": self.mode,
+                "status": self.status,
+                "seq": self.seq,
+                "created_at": self.created_at,
+                "finished_at": self.finished_at,
+                "pending_approval": self.pending_approval,
+            }
+
+    def subscribe(self, after_seq: int = 0, heartbeat_s: float = 4.0) -> Any:
+        cursor = max(0, int(after_seq))
+        while True:
+            with self.cond:
+                batch = [(s, e) for s, e in self.events if s > cursor]
+                done_now = self.status != "running"
+                if not batch and not done_now:
+                    self.cond.wait(timeout=heartbeat_s)
+                    batch = [(s, e) for s, e in self.events if s > cursor]
+                    done_now = self.status != "running"
+            if batch:
+                for s, e in batch:
+                    cursor = s
+                    yield e
+            elif done_now:
+                return
+            else:
+                yield {"type": "ping", "_seq": cursor, "_run_id": self.id}
+
+
+class AgentRunManager:
+    """Runs PicoStudio agents detached from HTTP sockets so tab refresh/close never kills work."""
+
+    def __init__(
+        self,
+        arbiter: GPUArbiter,
+        ws: Workspace,
+        chat_store: ChatSessionStore,
+        veliq: VeliqBridge,
+    ) -> None:
+        self.arbiter = arbiter
+        self.ws = ws
+        self.chat_store = chat_store
+        self.veliq = veliq
+        self._lock = threading.Lock()
+        self._runs: dict[str, AgentRun] = {}
+        self._approvals: dict[str, _ApprovalWaiter] = {}
+
+    def _prune_old(self) -> None:
+        now = time.time()
+        with self._lock:
+            stale = [
+                rid for rid, r in self._runs.items()
+                if r.status != "running" and r.finished_at and (now - r.finished_at) > 900
+            ]
+            for rid in stale:
+                self._runs.pop(rid, None)
+
+    def start_run(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        active_file: dict[str, str] | None = None,
+        mode: str = "agent",
+        auto_verify: bool = False,
+        test_cmd: str | None = None,
+        session_id: str | None = None,
+        approval_policy: str = "ask",
+        run_id: str | None = None,
+    ) -> AgentRun:
+        self._prune_old()
+        rid = (run_id or "").strip() or f"run_{secrets.token_hex(6)}"
+        ws_root_str = str(self.ws.root)
+        run = AgentRun(rid, ws_root_str, session_id, messages, mode)
+        with self._lock:
+            self._runs[rid] = run
+
+        def _approval_fn(aid: str, tool: str, title: str, detail: str, cancel_ev: threading.Event | None) -> tuple[bool, str]:
+            waiter = _ApprovalWaiter(aid, tool, title, detail)
+            with self._lock:
+                self._approvals[aid] = waiter
+
+            def _veliq_race() -> None:
+                if self.veliq.is_available():
+                    res = self.veliq.request_approval(title=title, command=detail, tool_name=tool, timeout_secs=90)
+                    if res is not None:
+                        waiter.resolve(res, "veliq")
+
+            threading.Thread(target=_veliq_race, daemon=True).start()
+            try:
+                return waiter.wait(timeout_s=95.0, cancel_event=cancel_ev)
+            finally:
+                with self._lock:
+                    self._approvals.pop(aid, None)
+
+        def _worker() -> None:
+            final_status = "done"
+            try:
+                for ev in run_agent_stream(
+                    self.arbiter,
+                    self.ws,
+                    messages,
+                    active_file=active_file,
+                    mode=mode,
+                    auto_verify=auto_verify,
+                    test_cmd=test_cmd,
+                    cancel_event=run.cancel_event,
+                    approval_policy=approval_policy,
+                    approval_fn=_approval_fn,
+                    veliq=self.veliq,
+                ):
+                    run.append(ev)
+                    if ev.get("type") == "error":
+                        final_status = "error"
+                if run.cancel_event.is_set():
+                    final_status = "cancelled"
+            except Exception as exc:
+                final_status = "error"
+                run.append({"type": "error", "error": str(exc)})
+                self.veliq.set_status("error", str(exc)[:80])
+            finally:
+                # Persist completed turn server-side BEFORE marking run finished so SSE [DONE] guarantees disk persistence
+                if run.session_id and (run.full_text.strip() or run.card_events):
+                    try:
+                        saved_msgs = list(run.base_messages) + [{
+                            "role": "assistant",
+                            "content": run.full_text.strip() or "(completed)",
+                            "events": run.card_events[-40:],
+                        }]
+                        self.chat_store.save_session(
+                            pathlib.Path(run.workspace_root),
+                            saved_msgs,
+                            session_id=run.session_id,
+                        )
+                    except Exception:
+                        pass
+                run.finish(final_status)
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return run
+
+    def get_run(self, run_id: str) -> AgentRun | None:
+        with self._lock:
+            return self._runs.get(run_id)
+
+    def cancel_run(self, run_id: str) -> bool:
+        with self._lock:
+            r = self._runs.get(run_id)
+        if r is None:
+            return False
+        r.cancel_event.set()
+        return True
+
+    def resolve_approval(self, approval_id: str, approved: bool) -> bool:
+        with self._lock:
+            w = self._approvals.get(approval_id)
+        if w is None:
+            return False
+        return w.resolve(approved, "ui")
+
+    def list_active(self, workspace_root: str | None = None) -> list[dict[str, Any]]:
+        self._prune_old()
+        with self._lock:
+            runs = list(self._runs.values())
+        out = []
+        now = time.time()
+        for r in runs:
+            if workspace_root and os.path.normcase(r.workspace_root) != os.path.normcase(workspace_root):
+                continue
+            if r.status == "running" or (r.finished_at and (now - r.finished_at) < 120):
+                out.append(r.snapshot())
+        out.sort(key=lambda x: x["created_at"], reverse=True)
+        return out
+
+
 def make_handler(
     arbiter: GPUArbiter,
     ws: Workspace,
@@ -71,6 +350,8 @@ def make_handler(
     session_csrf = csrf_token or secrets.token_urlsafe(24)
     active_cancels: dict[str, threading.Event] = {}
     cancels_lock = threading.Lock()
+    veliq = VeliqBridge(provider="picostudio", workspace_path=str(ws.root))
+    run_mgr = AgentRunManager(arbiter, ws, chat_store, veliq)
 
     class Handler(BaseHTTPRequestHandler):
         csrf_token = session_csrf
@@ -204,6 +485,31 @@ def make_handler(
                 rec = chat_store.load_session(ws.root, qs.get("id", ""))
                 self._json(rec if rec else {"error": "Chat session not found"}, status=200 if rec else 404)
                 return
+            if path == "/api/agent/runs/active":
+                self._json({"runs": run_mgr.list_active(str(ws.root))})
+                return
+            if path == "/api/agent/runs/stream":
+                run_id = qs.get("id", "")
+                after = int(qs.get("after", "0") or "0")
+                run = run_mgr.get_run(run_id)
+                if run is None:
+                    self._json({"error": "Agent run not found"}, status=404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                try:
+                    for ev in run.subscribe(after_seq=after, heartbeat_s=4.0):
+                        chunk = f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8")
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    # Detached run keeps running safely in background!
+                    pass
+                return
             if path == "/api/terminal/sessions":
                 self._json({"sessions": term_mgr.list_sessions()})
                 return
@@ -259,7 +565,7 @@ def make_handler(
 
             path = urllib.parse.urlparse(self.path).path
             try:
-                max_b = 24 * 1024 * 1024 if path in ("/api/media/upload-init", "/api/agent/chat") else 4 * 1024 * 1024
+                max_b = 24 * 1024 * 1024 if path in ("/api/media/upload-init", "/api/agent/chat", "/api/agent/runs") else 4 * 1024 * 1024
                 body = self._body_json(max_bytes=max_b)
             except ValueError as exc:
                 self._json({"error": str(exc)}, status=413)
@@ -270,6 +576,7 @@ def make_handler(
                 try:
                     new_root = ws.set_root(str(body.get("path") or ""))
                     term_mgr.set_cwd_all(new_root)
+                    veliq.set_workspace(str(new_root))
                     self._json({"ok": True, "root": str(new_root)})
                 except PermissionError as exc:
                     self._json({"error": str(exc)}, status=403)
@@ -280,6 +587,7 @@ def make_handler(
                 try:
                     new_root = ws.create_project(str(body.get("path") or ""))
                     term_mgr.set_cwd_all(new_root)
+                    veliq.set_workspace(str(new_root))
                     self._json({"ok": True, "root": str(new_root)})
                 except PermissionError as exc:
                     self._json({"error": str(exc)}, status=403)
@@ -350,11 +658,36 @@ def make_handler(
                 return
             if path == "/api/editor/inline-edit":
                 rel_p = str(body.get("path") or "file.py")
-                full_content = str(body.get("content") or "")
-                selection = str(body.get("selection") or "")
+                full_content = str(body.get("content") or "").replace("\r\n", "\n")
+                selection = str(body.get("selection") or "").replace("\r\n", "\n")
                 instruction = str(body.get("instruction") or "").strip()
-                target_code = selection if selection else full_content
-                scope_note = "ONLY the selected snippet" if selection else "the complete updated file"
+                cursor_line = max(1, int(body.get("cursor_line") or 1))
+                edit_mode = "selection" if selection else "full"
+                start_line = 1
+                end_line = max(1, len(full_content.splitlines()))
+
+                if selection:
+                    if len(selection) > 12000:
+                        self._json({"error": "Selected snippet exceeds 12 KB inline-edit limit. Select a smaller block or use Agent chat."}, status=400)
+                        return
+                    target_code = selection
+                    scope_note = "ONLY the selected snippet"
+                elif len(full_content) > 4500:
+                    # Safe windowed range around cursor_line — NEVER silently truncate & overwrite large files!
+                    all_lines = full_content.splitlines()
+                    total_l = len(all_lines)
+                    c_idx = min(max(1, cursor_line), max(1, total_l))
+                    start_line = max(1, c_idx - 40)
+                    end_line = min(total_l, c_idx + 40)
+                    while end_line > start_line and len("\n".join(all_lines[start_line - 1:end_line])) > 4500:
+                        end_line -= 5
+                    target_code = "\n".join(all_lines[start_line - 1:end_line])
+                    edit_mode = "window"
+                    scope_note = f"ONLY lines {start_line}-{end_line} of `{rel_p}`"
+                else:
+                    target_code = full_content
+                    scope_note = "the complete updated file"
+
                 ok, code, txt = arbiter.chat_complete(
                     [
                         {
@@ -365,10 +698,10 @@ def make_handler(
                                 "Output ONLY the exact replacement code — NO explanations, NO markdown fences."
                             ),
                         },
-                        {"role": "user", "content": f"Instruction: {instruction}\n\nCode to replace:\n```\n{target_code[:4500]}\n```"},
+                        {"role": "user", "content": f"Instruction: {instruction}\n\nCode to replace:\n```\n{target_code}\n```"},
                     ],
                     temperature=0.15,
-                    max_tokens=1200,
+                    max_tokens=1600,
                     timeout=120,
                 )
                 if not ok:
@@ -381,7 +714,15 @@ def make_handler(
                 ))
                 added = sum(1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++"))
                 removed = sum(1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---"))
-                self._json({"replacement": rep, "diff": "\n".join(diff_lines[:120]), "added": added, "removed": removed})
+                self._json({
+                    "replacement": rep,
+                    "mode": edit_mode,
+                    "start_line": start_line,
+                    "end_line": end_line,
+                    "diff": "\n".join(diff_lines[:120]),
+                    "added": added,
+                    "removed": removed,
+                })
                 return
 
             # ---- Chat Sessions ----
@@ -640,9 +981,53 @@ def make_handler(
                 self._json({"enhanced": enhanced})
                 return
 
-            # ---- Coding Agent v2 (with Server-Side Abort) ----
+            # ---- Coding Agent v3 (Detached Runs + Dual Approvals + Legacy /api/agent/chat) ----
+            if path == "/api/agent/runs":
+                ok, code, err = arbiter.ensure_coding_ready()
+                if not ok:
+                    self._json({"error": err}, status=code)
+                    return
+                msgs = list(body.get("messages") or [])
+                mode = str(body.get("mode") or "agent")
+                auto_verify = bool(body.get("auto_verify", False))
+                test_cmd = body.get("test_cmd")
+                active_file = body.get("active_file")
+                session_id = str(body.get("session_id") or "").strip() or None
+                approval_policy = str(body.get("approval_policy") or "ask").strip().lower()
+                if approval_policy not in ("ask", "auto"):
+                    approval_policy = "ask"
+                # Persist user prompt right away so refreshing mid-run never loses the question
+                if session_id and msgs:
+                    try:
+                        chat_store.save_session(ws.root, msgs, session_id=session_id)
+                    except Exception:
+                        pass
+                run = run_mgr.start_run(
+                    msgs,
+                    active_file=active_file,
+                    mode=mode,
+                    auto_verify=auto_verify,
+                    test_cmd=test_cmd,
+                    session_id=session_id,
+                    approval_policy=approval_policy,
+                    run_id=body.get("req_id"),
+                )
+                self._json({"ok": True, **run.snapshot()})
+                return
+            if path == "/api/agent/runs/cancel":
+                rid = str(body.get("run_id") or body.get("req_id") or "")
+                ok_c = run_mgr.cancel_run(rid)
+                self._json({"ok": ok_c})
+                return
+            if path == "/api/agent/approvals":
+                aid = str(body.get("approval_id") or "")
+                approved = bool(body.get("approved", False))
+                ok_a = run_mgr.resolve_approval(aid, approved)
+                self._json({"ok": ok_a, "approval_id": aid, "approved": approved}, status=200 if ok_a else 404)
+                return
             if path == "/api/agent/abort":
                 rid = str(body.get("req_id") or "")
+                run_mgr.cancel_run(rid)
                 with cancels_lock:
                     ev = active_cancels.get(rid)
                     if ev is not None:
@@ -671,6 +1056,8 @@ def make_handler(
                     for ev in run_agent_stream(
                         arbiter, ws, msgs, active_file=active_file, mode=mode,
                         auto_verify=auto_verify, test_cmd=test_cmd, cancel_event=cancel_ev,
+                        approval_policy=str(body.get("approval_policy") or "auto"),
+                        veliq=veliq,
                     ):
                         line = f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8")
                         self.wfile.write(line)

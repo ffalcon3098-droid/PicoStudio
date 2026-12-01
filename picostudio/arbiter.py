@@ -210,6 +210,7 @@ class GPUArbiter:
     def stop_media(self) -> None:
         with self._op_lock:
             with self.lock:
+                self._media_manually_stopped = True
                 proc = self.media_proc
                 self.media_proc = None
                 if self.media_job:
@@ -517,6 +518,7 @@ class GPUArbiter:
             env["SD_SEG_TIMING"] = "2"
 
             with self.lock:
+                self._media_manually_stopped = False
                 self.owner = "media"
                 self.last_error = ""
                 self.media_logs = [
@@ -575,8 +577,9 @@ class GPUArbiter:
                         self.media_job["status"] = "done" if code == 0 else "error"
                 if self.owner == "media":
                     self.owner = "idle"
+                manually_stopped = bool(getattr(self, "_media_manually_stopped", False))
             self._log(f"[Arbiter] Generation finished (code={code}) — GPU idle again.", media=True)
-            if was_coding and self.cfg.get("auto_resume_coding_after_media"):
+            if was_coding and not manually_stopped and self.cfg.get("auto_resume_coding_after_media"):
                 self.start_coding(self.coding_model)
 
         threading.Thread(target=_watch_media, daemon=True).start()

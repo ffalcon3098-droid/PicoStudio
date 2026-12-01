@@ -10,7 +10,9 @@ Licensed under the Apache License, Version 2.0.
 from __future__ import annotations
 
 import difflib
+import os
 import pathlib
+import tempfile
 import threading
 import uuid
 from typing import Any
@@ -72,8 +74,9 @@ class Workspace:
                 f"Cannot create project outside projects root: {cand} (allowed root: {self.projects_root})"
             ) from exc
         cand.mkdir(parents=True, exist_ok=True)
-        self.root = cand
-        return self.root
+        with self._lock:
+            self.root = cand
+        return cand
 
     def list_projects(self) -> list[dict[str, str]]:
         out: list[dict[str, str]] = []
@@ -84,21 +87,25 @@ class Workspace:
                     rp = str(d.resolve())
                     out.append({"name": d.name, "path": rp})
                     seen.add(rp)
-        cur = str(self.root.resolve())
+        with self._lock:
+            cur_root = self.root
+        cur = str(cur_root.resolve())
         if cur not in seen:
-            out.append({"name": self.root.name, "path": cur})
+            out.append({"name": cur_root.name, "path": cur})
         return out
 
     def safe_path(self, rel_path: str) -> pathlib.Path:
+        with self._lock:
+            root = self.root
         raw = (rel_path or "").strip()
         cand = pathlib.Path(raw)
         if cand.is_absolute():
             target = cand.resolve()
         else:
             rel_clean = raw.replace("\\", "/").lstrip("/")
-            target = (self.root / rel_clean).resolve()
+            target = (root / rel_clean).resolve()
         try:
-            target.relative_to(self.root)
+            target.relative_to(root)
         except ValueError as exc:
             raise PermissionError(
                 f"Access outside workspace is blocked: {rel_path} "
@@ -107,6 +114,8 @@ class Workspace:
         return target
 
     def list_tree(self, max_depth: int = 4, max_items: int = 400) -> list[dict[str, Any]]:
+        with self._lock:
+            root = self.root
         items: list[dict[str, Any]] = []
 
         def _walk(cur: pathlib.Path, depth: int) -> None:
@@ -119,24 +128,28 @@ class Workspace:
             for entry in entries:
                 if len(items) >= max_items:
                     return
+                if entry.is_symlink():
+                    continue
                 if entry.is_dir():
                     if entry.name in IGNORE_DIRS or entry.name.startswith("."):
                         continue
-                    rel = entry.relative_to(self.root).as_posix()
+                    rel = entry.relative_to(root).as_posix()
                     items.append({"path": rel, "name": entry.name, "kind": "dir", "depth": depth})
                     _walk(entry, depth + 1)
                 else:
-                    rel = entry.relative_to(self.root).as_posix()
+                    rel = entry.relative_to(root).as_posix()
                     try:
                         sz = entry.stat().st_size
                     except OSError:
                         sz = 0
                     items.append({"path": rel, "name": entry.name, "kind": "file", "depth": depth, "size": sz})
 
-        _walk(self.root, 0)
+        _walk(root, 0)
         return items
 
     def read_file(self, rel_path: str) -> dict[str, Any]:
+        with self._lock:
+            root = self.root
         p = self.safe_path(rel_path)
         if not p.exists() or not p.is_file():
             raise FileNotFoundError(f"File not found: {rel_path}")
@@ -147,16 +160,29 @@ class Workspace:
         if b"\x00" in raw[:8192]:
             raise ValueError(f"Binary file cannot be opened in the text editor: {rel_path}")
         content = raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
-        return {"path": p.relative_to(self.root).as_posix(), "content": content, "size": sz}
+        return {"path": p.relative_to(root).as_posix(), "content": content, "size": sz}
 
     def write_file(self, rel_path: str, content: str) -> dict[str, Any]:
+        with self._lock:
+            root = self.root
         p = self.safe_path(rel_path)
         orig_eol = "\r\n" if (p.is_file() and b"\r\n" in p.read_bytes()[:65536]) else "\n"
         norm = content.replace("\r\n", "\n")
         p.parent.mkdir(parents=True, exist_ok=True)
-        with p.open("w", encoding="utf-8", newline=orig_eol) as fh:
-            fh.write(norm)
-        return {"path": p.relative_to(self.root).as_posix(), "size": p.stat().st_size}
+        # Atomic temp-file + os.replace so crashes never leave half-written source files
+        fd, tmp_name = tempfile.mkstemp(prefix=".pico_", suffix=".tmp", dir=str(p.parent))
+        tmp_path = pathlib.Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline=orig_eol) as fh:
+                fh.write(norm)
+            os.replace(tmp_path, p)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        return {"path": p.relative_to(root).as_posix(), "size": p.stat().st_size}
 
     def write_file_with_diff(self, rel_path: str, content: str) -> dict[str, Any]:
         """Write file while recording a byte-exact undo snapshot and unified diff stats."""

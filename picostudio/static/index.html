@@ -218,6 +218,7 @@
             <option value="agent" selected>Agent v3 (16 Steps · AST + Git)</option>
           </select>
           <label title="Automatically runs workspace tests after edits and self-heals failures"><input type="checkbox" id="chkAutoVerify" checked /> Auto-Test</label>
+          <label title="Require Allow/Deny approval (here or on VELIQ Dock) before shell commands or file deletions"><input type="checkbox" id="chkSafeApprove" checked /> Safe Ask</label>
           <label style="cursor:pointer"><span class="pill">+ Image</span><input id="chatImg" type="file" accept="image/*" style="display:none" onchange="onChatImg(event)" /></label>
           <span id="chatImgTag" style="display:none" class="pill ok">Image attached</span>
           <button class="sm" style="margin-left:auto" onclick="newChatSession()">Clear</button>

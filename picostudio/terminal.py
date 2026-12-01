@@ -181,7 +181,12 @@ class TerminalSession:
         self._emit(f"\x1b[36mPS {cwd_str}>\x1b[0m \x1b[1m{cmd}\x1b[0m")
 
         shell_cmd = (
-            ["powershell", "-NoProfile", "-Command", cmd]
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; " + cmd,
+            ]
             if os.name == "nt"
             else ["/bin/sh", "-c", cmd]
         )
@@ -390,4 +395,7 @@ class TerminalManager:
         with self.lock:
             sessions = list(self.sessions.values())
         for s in sessions:
+            with s.cond:
+                s._closed = True
+                s.cond.notify_all()
             s.stop()

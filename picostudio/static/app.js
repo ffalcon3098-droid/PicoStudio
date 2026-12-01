@@ -427,10 +427,15 @@ function askAiFixDiag(line, msg){
 function openInlineEditBar(){
   if(!activeTab){ alert('Open a file first.'); return; }
   const s = editor.selectionStart, end = editor.selectionEnd;
+  const cursorLine = editor.value.slice(0, s).split('\n').length;
   inlineEditState = {
     start: s, end: end,
+    cursorLine,
     selection: editor.value.slice(s, end),
     replacement: null,
+    mode: s !== end ? 'selection' : 'full',
+    startLine: 1,
+    endLine: 1,
   };
   const bar = document.getElementById('inlineKBar');
   bar.style.display = 'flex';
@@ -439,7 +444,9 @@ function openInlineEditBar(){
   inp.value = '';
   inp.placeholder = inlineEditState.selection
     ? `What should change in the selected ${inlineEditState.selection.split('\n').length} lines?...`
-    : 'What should change in the active file? (edits entire file if nothing selected)...';
+    : (editor.value.length > 4500
+      ? `Edit ~80 lines around line ${cursorLine} (or select a range)...`
+      : 'What should change in the active file? (edits entire file if nothing selected)...');
   inp.focus();
 }
 function closeInlineEditBar(){
@@ -459,13 +466,18 @@ async function runInlineEdit(){
         path: activeTab, content: editor.value,
         selection: inlineEditState.selection, instruction: instr,
         start: inlineEditState.start, end: inlineEditState.end,
+        cursor_line: inlineEditState.cursorLine || 1,
       })
     });
     const j = await r.json();
     if(!r.ok || j.replacement == null){ alert(j.error || 'Could not generate edit.'); return; }
     inlineEditState.replacement = j.replacement;
+    inlineEditState.mode = j.mode || (inlineEditState.selection ? 'selection' : 'full');
+    inlineEditState.startLine = j.start_line || 1;
+    inlineEditState.endLine = j.end_line || 1;
+    const scopeTxt = inlineEditState.mode === 'window' ? ` (Lines ${inlineEditState.startLine}–${inlineEditState.endLine})` : '';
     document.getElementById('inlineKDiff').textContent = j.diff || j.replacement;
-    document.getElementById('inlineKStats').textContent = `+${j.added||0} / -${j.removed||0} lines`;
+    document.getElementById('inlineKStats').textContent = `+${j.added||0} / -${j.removed||0} lines${scopeTxt}`;
     document.getElementById('inlineKPreview').style.display = 'flex';
   }finally{
     btn.disabled = false; btn.textContent = 'Preview';
@@ -473,8 +485,16 @@ async function runInlineEdit(){
 }
 function applyInlineEdit(){
   if(!inlineEditState || inlineEditState.replacement == null) return;
-  if(inlineEditState.selection){
+  if(inlineEditState.mode === 'selection' || inlineEditState.selection){
     replaceEditorRange(inlineEditState.start, inlineEditState.end, inlineEditState.replacement, inlineEditState.start, inlineEditState.start + inlineEditState.replacement.length);
+  }else if(inlineEditState.mode === 'window'){
+    const lines = editor.value.split('\n');
+    const sIdx = Math.max(0, (inlineEditState.startLine || 1) - 1);
+    const eIdx = Math.min(lines.length, inlineEditState.endLine || lines.length);
+    const repLines = inlineEditState.replacement.split('\n');
+    lines.splice(sIdx, Math.max(0, eIdx - sIdx), ...repLines);
+    const merged = lines.join('\n');
+    replaceEditorRange(0, editor.value.length, merged, inlineEditState.start, inlineEditState.start);
   }else{
     replaceEditorRange(0, editor.value.length, inlineEditState.replacement, 0, 0);
   }
@@ -545,8 +565,8 @@ async function persistCurrentChat(){
     if(r && r.id){ currentChatId = r.id; loadChatSessions(); }
   }catch(e){}
 }
-async function selectChatSession(sid){
-  abortAgent();
+async function selectChatSession(sid, opts={}){
+  if(!opts.keepStream) detachAgentStreamOnly();
   if(!sid){ newChatSession(); return; }
   const r = await fetch('/api/chat/session?id='+encodeURIComponent(sid)).then(x=>x.json());
   if(!r || !r.messages) return;
@@ -562,10 +582,27 @@ async function selectChatSession(sid){
     const d = document.createElement('div');
     d.className = 'msg' + (m.role==='user' ? ' user' : '');
     const who = m.role==='user' ? 'You' : 'Agent';
-    d.innerHTML = `<div class="msg-hdr"><span>${who}</span><span>Saved</span></div><div>${m.role==='user'?escHtml(m.content):renderAgentMarkdown(m.content, 's'+idx)}</div>`;
+    let toolsHtml = '';
+    if(m.role!=='user' && Array.isArray(m.events) && m.events.length){
+      toolsHtml = '<div class="tools" style="display:flex;flex-direction:column;gap:4px;margin-bottom:6px">' + m.events.map(ev=>{
+        if(ev.type==='tool'){
+          return `<div class="pill" style="border-radius:6px">⚙ ${escHtml(ev.name||'tool')}(${escHtml(JSON.stringify(ev.args||{}).slice(0,80))})</div>`;
+        }
+        if(ev.type==='file_changed'){
+          const ico = ev.deleted ? '🗑' : '✏';
+          return `<div class="code-blk"><div class="code-blk-h"><span>${ico} ${escHtml(ev.path||'')} <b style="color:var(--ok)">+${ev.added||0}</b> <b style="color:var(--err)">-${ev.removed||0}</b></span>${ev.deleted?'':`<button class="sm" onclick="openFile(${escJsArg(ev.path)})">Open</button>`}</div></div>`;
+        }
+        if(ev.type==='verify'){
+          return `<div class="verify-card ${ev.passed?'ok':'fail'}"><div class="vh"><span>${ev.passed?'✓':'✗'} ${escHtml(ev.command||'tests')} (exit ${ev.exit_code||0})</span></div></div>`;
+        }
+        return '';
+      }).join('') + '</div>';
+    }
+    d.innerHTML = `<div class="msg-hdr"><span>${who}</span><span>Saved</span></div>${toolsHtml}<div>${m.role==='user'?escHtml(m.content):renderAgentMarkdown(m.content, 's'+idx)}</div>`;
     feed.appendChild(d);
   }
   feed.scrollTop = feed.scrollHeight;
+  loadChatSessions();
 }
 function newChatSession(){
   abortAgent();
@@ -1685,18 +1722,27 @@ function askAiAboutFile(prefix){
 let msgSeqCounter = 0;
 
 function renderAgentMarkdown(txt, msgKey='m0'){
-  const parts = txt.split(/```(\w*)\n([\s\S]*?)```/g);
+  const parts = String(txt||'').split(/```([A-Za-z0-9_+.-]*)\r?\n([\s\S]*?)```/g);
   let html = '';
   let blkIdx = 0;
   for(let i=0;i<parts.length;i+=3){
-    html += escHtml(parts[i]||'').replace(/`([^`]+)`/g,'<code style="background:#0f172a;padding:1px 4px;border-radius:3px">$1</code>').replace(/\n/g,'<br>');
+    let seg = escHtml(parts[i]||'');
+    seg = seg
+      .replace(/^### (.+)$/gm, '<div style="font-weight:700;font-size:13px;margin:8px 0 3px;color:var(--tx)">$1</div>')
+      .replace(/^## (.+)$/gm, '<div style="font-weight:700;font-size:14px;margin:10px 0 4px;color:var(--tx)">$1</div>')
+      .replace(/^# (.+)$/gm, '<div style="font-weight:700;font-size:15px;margin:10px 0 4px;color:var(--acc)">$1</div>')
+      .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>')
+      .replace(/`([^`]+)`/g, '<code style="background:#0f172a;padding:1px 4px;border-radius:3px">$1</code>')
+      .replace(/^\s*[-*] (.+)$/gm, '<div style="padding-left:10px">• $1</div>')
+      .replace(/\n/g, '<br>');
+    html += seg;
     if(i+2 < parts.length){
       const lang = parts[i+1] || 'code';
       const code = (parts[i+2] || '').trimEnd();
       if(!code.trim()) continue;
       const id = `cb_${msgKey}_${blkIdx++}`;
       codeBlockStore[id] = code;
-      const isShell = /^(sh|bash|powershell|ps1|cmd)$/i.test(lang);
+      const isShell = /^(sh|bash|powershell|ps1|cmd|shell)$/i.test(lang);
       const actBtn = isShell
         ? `<button class="sm primary" onclick="if(confirm('Run this shell command in the terminal?\\n\\n'+codeBlockStore['${id}']))runTerm(codeBlockStore['${id}'])">Run in Terminal</button>`
         : `<button class="sm primary" onclick="applyCodeToEditor('${id}')">Apply to Editor</button>`;
@@ -1721,11 +1767,54 @@ function applyCodeToEditor(id){
   updateGutter(); renderTabs(); saveActiveFile();
 }
 
+function smartScrollFeed(feed, force=false){
+  if(!feed) return;
+  const nearBottom = (feed.scrollHeight - feed.scrollTop - feed.clientHeight) < 95;
+  if(force || nearBottom) feed.scrollTop = feed.scrollHeight;
+}
+
+async function reloadTabFromDisk(path, btnEl){
+  try{
+    const r = await fetch('/api/workspace/file?path='+encodeURIComponent(path));
+    const j = await r.json();
+    if(!r.ok) return;
+    openTabs[path] = {content: j.content, saved: j.content};
+    if(activeTab === path){
+      editor.value = j.content;
+      updateGutter(); checkActiveDiagnostics();
+    }
+    renderTabs();
+    if(btnEl){ btnEl.textContent = '✓ Reloaded'; btnEl.disabled = true; }
+  }catch(e){}
+}
+
+function detachAgentStreamOnly(){
+  if(agentAbortCtrl){ agentAbortCtrl.abort(); agentAbortCtrl = null; }
+}
+
 function abortAgent(){
   if(activeAgentReqId){
-    fetch('/api/agent/abort',{method:'POST',body:JSON.stringify({req_id: activeAgentReqId})}).catch(()=>{});
+    fetch('/api/agent/runs/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({run_id: activeAgentReqId})}).catch(()=>{});
+    fetch('/api/agent/abort',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({req_id: activeAgentReqId})}).catch(()=>{});
   }
   if(agentAbortCtrl){ agentAbortCtrl.abort(); agentAbortCtrl = null; }
+}
+
+async function respondAgentApproval(approvalId, approved, btnEl){
+  const card = btnEl ? btnEl.closest('.approval-card') : document.querySelector(`[data-approval-id="${approvalId}"]`);
+  if(card){
+    card.querySelectorAll('button').forEach(b=>b.disabled=true);
+  }
+  try{
+    const r = await fetch('/api/agent/approvals',{
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({approval_id: approvalId, approved: !!approved})
+    });
+    if(r.ok && card){
+      const st = card.querySelector('.apr-st');
+      if(st) st.textContent = approved ? '✓ Allowed (PicoStudio UI)' : '✗ Denied (PicoStudio UI)';
+    }
+  }catch(e){}
 }
 
 const turnCheckpointStore = {};
@@ -1787,61 +1876,33 @@ function updateAgentCtxPill(ev){
   el.title = `Step ${ev.step||1}/${ev.max_steps||16} · ~${toks} / ${lim} tok${ev.compacted ? ' (older tool outputs compacted)' : ''}`;
 }
 
-async function sendAgent(){
-  const inp = document.getElementById('chatInp');
-  const text = inp.value.trim();
-  if(!text && !chatImgData) return;
-  inp.value = '';
+async function attachAgentRunStream(runId, aDiv, msgKey, afterSeq=0){
   const feed = document.getElementById('chatFeed');
-
-  let uContent = text;
-  if(chatImgData){
-    uContent = [{type:'text',text:text||'Inspect this screenshot.'},{type:'image_url',image_url:{url:chatImgData}}];
-    chatImgData = null; document.getElementById('chatImg').value=''; document.getElementById('chatImgTag').style.display='none';
-  }
-  chatHistory.push({role:'user', content:uContent});
-
-  const uDiv = document.createElement('div');
-  uDiv.className='msg user';
-  uDiv.innerHTML=`<div class="msg-hdr"><span>You</span><span>${activeTab?escHtml(activeTab):'Project'}</span></div><div>${escHtml(text)}</div>`;
-  feed.appendChild(uDiv);
-
-  const activeModelName = document.getElementById('modelSel')?.value || 'AI';
-  const aDiv = document.createElement('div');
-  aDiv.className='msg';
-  aDiv.innerHTML=`<div class="msg-hdr"><span>${escHtml(activeModelName)}</span><span class="st">Scanning project...</span></div><div class="tools" style="display:flex;flex-direction:column;gap:4px;margin-bottom:6px"></div><div class="bd">...</div>`;
-  feed.appendChild(aDiv);
-  feed.scrollTop = feed.scrollHeight;
-
-  const btn = document.getElementById('chatSendBtn'); btn.disabled=true;
-  const abtn = document.getElementById('chatAbortBtn'); abtn.style.display='inline-block';
+  const btn = document.getElementById('chatSendBtn');
+  const abtn = document.getElementById('chatAbortBtn');
+  btn.disabled = true; abtn.style.display = 'inline-block';
+  detachAgentStreamOnly();
   agentAbortCtrl = new AbortController();
-  activeAgentReqId = 'req_' + Math.random().toString(36).slice(2, 10);
-  const mode = document.getElementById('agentMode').value;
-  const autoVerify = !!document.getElementById('chkAutoVerify')?.checked;
-  const activePayload = (document.getElementById('chkIncludeFile').checked && activeTab && openTabs[activeTab])
-    ? (mode === 'fast' ? {path: activeTab, content: openTabs[activeTab].content} : {path: activeTab})
-    : null;
-  const msgKey = 'm' + (++msgSeqCounter);
+  activeAgentReqId = runId;
+
   let full = ''; let toks = 0; const t0 = performance.now();
   let rafPending = false;
+  const collectedEvents = [];
   const flushMd = ()=>{
     rafPending = false;
     aDiv.querySelector('.bd').innerHTML = renderAgentMarkdown(full, msgKey);
-    feed.scrollTop = feed.scrollHeight;
+    smartScrollFeed(feed);
   };
+
   let completedOk = false;
   try{
-    const resp = await fetch('/api/agent/chat',{
-      method:'POST',headers:{'Content-Type':'application/json'},
+    const resp = await fetch(`/api/agent/runs/stream?id=${encodeURIComponent(runId)}&after=${afterSeq}`, {
       signal: agentAbortCtrl.signal,
-      body:JSON.stringify({req_id: activeAgentReqId, messages: chatHistory, mode, auto_verify: autoVerify, active_file: activePayload})
     });
     if(!resp.ok){
       const err = await resp.json().catch(()=>({error:resp.statusText}));
       aDiv.querySelector('.bd').textContent = 'Error: ' + (err.error||resp.status);
-      chatHistory.pop();
-      return;
+      return false;
     }
     const reader = resp.body.getReader(); const dec = new TextDecoder(); let buf='';
     const toolsEl = aDiv.querySelector('.tools');
@@ -1855,33 +1916,58 @@ async function sendAgent(){
         if(!ds || ds==='[DONE]') continue;
         try{
           const ev = JSON.parse(ds);
+          if(ev.type==='ping') continue;
           if(ev.type==='status'){
             aDiv.querySelector('.st').textContent = ev.text;
           }else if(ev.type==='metrics'){
             updateAgentCtxPill(ev);
           }else if(ev.type==='tool'){
+            collectedEvents.push({type:'tool', name:ev.name, args:ev.args});
             const d = document.createElement('div');
             d.className = 'pill';
             d.style.borderRadius = '6px';
             d.textContent = `⚙ ${ev.name}(${JSON.stringify(ev.args||{}).slice(0,80)})`;
             toolsEl.appendChild(d);
+          }else if(ev.type==='approval_required'){
+            const ac = document.createElement('div');
+            ac.className = 'approval-card';
+            ac.setAttribute('data-approval-id', ev.approval_id||'');
+            ac.style.cssText = 'border:1px solid #f59e0b;background:rgba(245,158,11,0.08);border-radius:8px;padding:8px 10px;display:flex;flex-direction:column;gap:6px';
+            ac.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;gap:6px"><b style="color:#fbbf24;font-size:11.5px">⚡ Approval Required · ${escHtml(ev.tool||'tool')}</b><span class="apr-st" style="font-size:10.5px;color:var(--mut)">Synced with VELIQ Dock</span></div><pre style="margin:0;padding:5px 7px;background:rgba(0,0,0,0.3);border-radius:5px;font-size:11px;white-space:pre-wrap;word-break:break-all">${escHtml(ev.command||ev.title||'')}</pre><div class="row" style="gap:6px"><button class="sm primary" onclick="respondAgentApproval(${escJsArg(ev.approval_id)},true,this)">✓ Allow</button><button class="sm danger" onclick="respondAgentApproval(${escJsArg(ev.approval_id)},false,this)">✗ Deny</button></div>`;
+            toolsEl.appendChild(ac);
+            smartScrollFeed(feed, true);
+          }else if(ev.type==='approval_resolved'){
+            const ac = toolsEl.querySelector(`[data-approval-id="${ev.approval_id}"]`);
+            if(ac){
+              ac.querySelectorAll('button').forEach(b=>b.disabled=true);
+              const st = ac.querySelector('.apr-st');
+              if(st) st.textContent = ev.approved ? `✓ Allowed (${ev.source||'ui'})` : `✗ Denied (${ev.source||'ui'})`;
+              ac.style.borderColor = ev.approved ? 'var(--ok)' : 'var(--err)';
+            }
           }else if(ev.type==='tool_result'){
             const d = document.createElement('div');
             d.style.cssText = 'font-size:11px;color:var(--mut);padding-left:6px';
             d.textContent = `↳ ${ev.summary}`;
             toolsEl.appendChild(d);
           }else if(ev.type==='file_changed'){
+            collectedEvents.push({type:'file_changed', path:ev.path, added:ev.added, removed:ev.removed, deleted:ev.deleted});
             loadTree(); loadGitStatus(false);
+            let dirtyWarnBtn = '';
             if(ev.deleted){
               closeTab(ev.path);
             }else if(openTabs[ev.path]){
-              delete openTabs[ev.path]; openFile(ev.path);
+              const isDirty = openTabs[ev.path].content !== openTabs[ev.path].saved;
+              if(isDirty){
+                dirtyWarnBtn = `<button class="sm" style="border-color:#f59e0b;color:#fbbf24" title="Tab has unsaved edits; click to load agent's disk version" onclick="reloadTabFromDisk(${escJsArg(ev.path)},this)">↻ Reload Disk</button>`;
+              }else{
+                reloadTabFromDisk(ev.path, null);
+              }
             }
             const dc = document.createElement('div');
             dc.className = 'code-blk';
             const ico = ev.deleted ? '🗑' : '✏';
             const openBtn = ev.deleted ? '' : `<button class="sm" onclick="openFile(${escJsArg(ev.path)})">Open</button>`;
-            dc.innerHTML = `<div class="code-blk-h"><span>${ico} ${escHtml(ev.path)} <b style="color:var(--ok)">+${ev.added||0}</b> <b style="color:var(--err)">-${ev.removed||0}</b></span><div class="row" style="gap:4px">${openBtn}${ev.undo_id?`<button class="sm danger" onclick="undoAgentEdit(${escJsArg(ev.undo_id)},this)">Undo</button>`:''}</div></div>${ev.diff?`<pre style="max-height:110px;font-size:10.8px">${escHtml(ev.diff)}</pre>`:''}`;
+            dc.innerHTML = `<div class="code-blk-h"><span>${ico} ${escHtml(ev.path)} <b style="color:var(--ok)">+${ev.added||0}</b> <b style="color:var(--err)">-${ev.removed||0}</b></span><div class="row" style="gap:4px">${dirtyWarnBtn}${openBtn}${ev.undo_id?`<button class="sm danger" onclick="undoAgentEdit(${escJsArg(ev.undo_id)},this)">Undo</button>`:''}</div></div>${ev.diff?`<pre style="max-height:110px;font-size:10.8px">${escHtml(ev.diff)}</pre>`:''}`;
             toolsEl.appendChild(dc);
           }else if(ev.type==='turn_checkpoint'){
             const cpId = 'cp_' + Math.random().toString(36).slice(2, 9);
@@ -1894,6 +1980,7 @@ async function sendAgent(){
             cpc.innerHTML = `<span>📌 Turn Checkpoint: ${nFiles} file(s) · ${nEdits} edit(s)</span><button class="sm danger" onclick="undoTurnCheckpoint(${escJsArg(cpId)},this)">↺ Undo Full Turn</button>`;
             aDiv.appendChild(cpc);
           }else if(ev.type==='verify'){
+            collectedEvents.push({type:'verify', passed:ev.passed, command:ev.command, exit_code:ev.exit_code});
             const vc = document.createElement('div');
             vc.className = 'verify-card ' + (ev.passed ? 'ok' : 'fail');
             const ttl = ev.passed
@@ -1911,23 +1998,119 @@ async function sendAgent(){
             const sec = (performance.now()-t0)/1000;
             aDiv.querySelector('.st').textContent = `${toks} tok · ${(toks/Math.max(0.2,sec)).toFixed(1)} t/s`;
             if(!rafPending){ rafPending = true; requestAnimationFrame(flushMd); }
+          }else if(ev.type==='done'){
+            if(ev.full_text && !full) full = ev.full_text;
+            aDiv.querySelector('.st').textContent = toks ? `Done · ${toks} tok` : 'Done';
           }else if(ev.type==='error'){
             aDiv.querySelector('.bd').textContent = 'Error: ' + ev.error;
           }
-          feed.scrollTop = feed.scrollHeight;
+          smartScrollFeed(feed);
         }catch(e){}
       }
     }
     if(full) flushMd();
     completedOk = true;
-    chatHistory.push({role:'assistant', content:full});
+    chatHistory.push({role:'assistant', content:full, events: collectedEvents});
     persistCurrentChat();
+    return true;
   }catch(e){
-    if(!completedOk) chatHistory.pop();
-    aDiv.querySelector('.bd').textContent = (e.name==='AbortError') ? 'Stopped.' : ('Connection error: ' + e);
+    if(e.name!=='AbortError'){
+      aDiv.querySelector('.bd').textContent = 'Connection error: ' + e;
+    }else if(!full){
+      aDiv.querySelector('.st').textContent = 'Detached / Stopped';
+    }
+    return false;
   }finally{
-    btn.disabled = false; abtn.style.display='none'; agentAbortCtrl = null; activeAgentReqId = null;
+    if(activeAgentReqId === runId){
+      btn.disabled = false; abtn.style.display='none'; agentAbortCtrl = null; activeAgentReqId = null;
+    }
   }
+}
+
+async function sendAgent(){
+  const inp = document.getElementById('chatInp');
+  const text = inp.value.trim();
+  if(!text && !chatImgData) return;
+  inp.value = '';
+  const feed = document.getElementById('chatFeed');
+
+  if(!currentChatId){
+    currentChatId = 'chat_' + Math.random().toString(36).slice(2, 10);
+  }
+
+  let uContent = text;
+  if(chatImgData){
+    uContent = [{type:'text',text:text||'Inspect this screenshot.'},{type:'image_url',image_url:{url:chatImgData}}];
+    chatImgData = null; document.getElementById('chatImg').value=''; document.getElementById('chatImgTag').style.display='none';
+  }
+  chatHistory.push({role:'user', content:uContent});
+
+  const uDiv = document.createElement('div');
+  uDiv.className='msg user';
+  uDiv.innerHTML=`<div class="msg-hdr"><span>You</span><span>${activeTab?escHtml(activeTab):'Project'}</span></div><div>${escHtml(text)}</div>`;
+  feed.appendChild(uDiv);
+
+  const activeModelName = document.getElementById('modelSel')?.value || 'AI';
+  const aDiv = document.createElement('div');
+  aDiv.className='msg';
+  aDiv.innerHTML=`<div class="msg-hdr"><span>${escHtml(activeModelName)}</span><span class="st">Starting detached run...</span></div><div class="tools" style="display:flex;flex-direction:column;gap:4px;margin-bottom:6px"></div><div class="bd">...</div>`;
+  feed.appendChild(aDiv);
+  smartScrollFeed(feed, true);
+
+  const mode = document.getElementById('agentMode').value;
+  const autoVerify = !!document.getElementById('chkAutoVerify')?.checked;
+  const approvalPolicy = document.getElementById('chkSafeApprove')?.checked ? 'ask' : 'auto';
+  const activePayload = (document.getElementById('chkIncludeFile').checked && activeTab && openTabs[activeTab])
+    ? (mode === 'fast' ? {path: activeTab, content: openTabs[activeTab].content} : {path: activeTab})
+    : null;
+  const msgKey = 'm' + (++msgSeqCounter);
+
+  const btn = document.getElementById('chatSendBtn'); btn.disabled = true;
+  try{
+    const startResp = await fetch('/api/agent/runs',{
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({
+        messages: chatHistory,
+        mode,
+        auto_verify: autoVerify,
+        approval_policy: approvalPolicy,
+        active_file: activePayload,
+        session_id: currentChatId,
+      })
+    });
+    const started = await startResp.json().catch(()=>({error:startResp.statusText}));
+    if(!startResp.ok || !started.run_id){
+      aDiv.querySelector('.bd').textContent = 'Error: ' + (started.error||startResp.status);
+      chatHistory.pop();
+      btn.disabled = false;
+      return;
+    }
+    loadChatSessions();
+    await attachAgentRunStream(started.run_id, aDiv, msgKey, 0);
+  }catch(e){
+    chatHistory.pop();
+    aDiv.querySelector('.bd').textContent = 'Connection error: ' + e;
+    btn.disabled = false;
+  }
+}
+
+async function reconnectActiveAgentRun(){
+  if(activeAgentReqId) return;
+  try{
+    const r = await fetch('/api/agent/runs/active').then(x=>x.json());
+    const running = (r.runs || []).find(x=>x.status === 'running');
+    if(!running) return;
+    if(running.session_id && running.session_id !== currentChatId){
+      await selectChatSession(running.session_id, {keepStream: true});
+    }
+    const feed = document.getElementById('chatFeed');
+    const aDiv = document.createElement('div');
+    aDiv.className = 'msg';
+    aDiv.innerHTML = `<div class="msg-hdr"><span>Agent (Reconnected)</span><span class="st">Reattaching live stream...</span></div><div class="tools" style="display:flex;flex-direction:column;gap:4px;margin-bottom:6px"></div><div class="bd">...</div>`;
+    feed.appendChild(aDiv);
+    smartScrollFeed(feed, true);
+    await attachAgentRunStream(running.run_id, aDiv, 'm' + (++msgSeqCounter), 0);
+  }catch(e){}
 }
 
 /* Video & Image Studio */
@@ -2105,7 +2288,8 @@ function approvePlanAndRun(btnEl){
 
 applyTheme(currentTheme); applyFontSize(editorFontPx);
 loadProjects(); loadCodingModels(); loadTree(); loadGitStatus(false); loadChatSessions(); pollStatus(); pollTerminal();
+reconnectActiveAgentRun();
 setInterval(()=>{ if(!document.hidden) pollStatus(); }, 2500);
 setInterval(()=>{ if(!document.hidden) loadTermSessions(); }, 3500);
 setInterval(()=>{ if(!document.hidden) loadGitStatus(false); }, 6000);
-document.addEventListener('visibilitychange', ()=>{ if(!document.hidden){ pollStatus(); loadGitStatus(false); } });
+document.addEventListener('visibilitychange', ()=>{ if(!document.hidden){ pollStatus(); loadGitStatus(false); reconnectActiveAgentRun(); } });

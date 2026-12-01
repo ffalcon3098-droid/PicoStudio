@@ -80,9 +80,9 @@ def get_status(ws: Workspace) -> dict[str, Any]:
     for line in out.splitlines():
         if line.startswith("## "):
             hdr = line[3:].strip()
-            m_b = re.match(r"^(?:No commits yet on )?([^\s.]+)", hdr)
+            m_b = re.match(r"^(?:No commits yet on )?(.+?)(?:\.\.\.|$)", hdr)
             if m_b:
-                branch = m_b.group(1)
+                branch = m_b.group(1).strip()
             m_a = re.search(r"ahead (\d+)", hdr)
             m_d = re.search(r"behind (\d+)", hdr)
             ahead = int(m_a.group(1)) if m_a else 0

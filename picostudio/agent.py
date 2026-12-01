@@ -24,11 +24,15 @@ import pathlib
 import re
 import subprocess
 import threading
+import time
+import urllib.error
 import urllib.request
+import uuid
 from typing import Any, Iterator
 
 from picostudio import diagnostics, git_ops, symbols
 from picostudio.arbiter import GPUArbiter
+from picostudio.veliq_bridge import VeliqBridge
 from picostudio.workspace import Workspace
 
 AGENT_TOOLS: list[dict[str, Any]] = [
@@ -185,10 +189,20 @@ _CODE_MAP_EXTS = {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".rs", ".go"}
 def detect_test_command(ws: Workspace) -> str | None:
     """Auto-detect the best local test command for the active workspace."""
     tests_dir = ws.root / "tests"
+    has_pytest_cfg = any((ws.root / f).is_file() for f in ("pytest.ini", "conftest.py"))
+    if not has_pytest_cfg and (ws.root / "pyproject.toml").is_file():
+        try:
+            has_pytest_cfg = "pytest" in (ws.root / "pyproject.toml").read_text(encoding="utf-8", errors="replace").lower()
+        except OSError:
+            pass
     if tests_dir.is_dir() and any(tests_dir.glob("test_*.py")):
-        return "py -m unittest discover -s tests -v"
+        return "py -m pytest -q" if has_pytest_cfg else "py -m unittest discover -s tests -v"
     if any(ws.root.glob("test_*.py")):
-        return "py -m unittest discover -v"
+        return "py -m pytest -q" if has_pytest_cfg else "py -m unittest discover -v"
+    if (ws.root / "Cargo.toml").is_file():
+        return "cargo test"
+    if (ws.root / "go.mod").is_file():
+        return "go test ./..."
     pkg_json = ws.root / "package.json"
     if pkg_json.is_file():
         try:
@@ -201,43 +215,117 @@ def detect_test_command(ws: Workspace) -> str | None:
     return None
 
 
+_SENSITIVE_ENV_TOKENS = ("API_KEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL", "PRIVATE_KEY")
+
+
 def _build_ws_env(ws: Workspace) -> dict[str, str]:
-    env = os.environ.copy()
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not any(tok in k.upper() for tok in _SENSITIVE_ENV_TOKENS)
+    }
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = str(ws.root) + (os.pathsep + existing_pp if existing_pp else "")
     env["PYTHONDONTWRITEBYTECODE"] = "1"  # Avoid same-second/same-size stale .pyc during self-heal loops
+    env["PYTHONIOENCODING"] = "utf-8"
     return env
 
 
-def run_workspace_tests(ws: Workspace, custom_cmd: str | None = None, timeout: int = 45) -> dict[str, Any]:
+def _kill_proc_tree(proc: subprocess.Popen[Any]) -> None:
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, creationflags=flags)
+        else:
+            proc.kill()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _run_cancellable_shell(
+    ws: Workspace,
+    cmd: str,
+    *,
+    timeout: int = 45,
+    cancel_event: threading.Event | None = None,
+) -> tuple[int, str, bool, bool]:
+    """Run a shell command with 100ms cancel polling and clean process-tree kill. Returns (rc, output, timed_out, cancelled)."""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    env = _build_ws_env(ws)
+    ps_cmd = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; " + cmd
+    argv = ["powershell", "-NoProfile", "-Command", ps_cmd] if os.name == "nt" else ["/bin/sh", "-c", cmd]
+    proc = subprocess.Popen(
+        argv,
+        cwd=str(ws.root),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=flags,
+    )
+    chunks: list[str] = []
+
+    def _reader() -> None:
+        assert proc.stdout is not None
+        try:
+            for ln in proc.stdout:
+                chunks.append(ln)
+                if sum(len(c) for c in chunks) > 120_000:
+                    break
+        except Exception:
+            pass
+        finally:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+
+    rt = threading.Thread(target=_reader, daemon=True)
+    rt.start()
+    deadline = time.monotonic() + max(1, timeout)
+    while proc.poll() is None:
+        if cancel_event is not None and cancel_event.is_set():
+            _kill_proc_tree(proc)
+            rt.join(timeout=0.5)
+            return -1, "".join(chunks).strip(), False, True
+        if time.monotonic() > deadline:
+            _kill_proc_tree(proc)
+            rt.join(timeout=0.5)
+            return 124, "".join(chunks).strip(), True, False
+        time.sleep(0.1)
+    rt.join(timeout=1.0)
+    return int(proc.returncode or 0), "".join(chunks).strip(), False, False
+
+
+def run_workspace_tests(
+    ws: Workspace,
+    custom_cmd: str | None = None,
+    timeout: int = 45,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
     """Execute workspace tests and return structured pass/fail diagnostics."""
     cmd = (custom_cmd or "").strip() or detect_test_command(ws)
     if not cmd:
         return {"ran": False, "passed": True, "command": "", "exit_code": 0, "output": "No automated test command detected in workspace."}
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    env = _build_ws_env(ws)
     try:
-        res = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", cmd],
-            cwd=str(ws.root),
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            creationflags=flags,
-        )
-        out = ((res.stdout or "") + ("\n" + res.stderr if res.stderr else "")).strip()
+        rc, out, timed_out, cancelled = _run_cancellable_shell(ws, cmd, timeout=timeout, cancel_event=cancel_event)
+        if cancelled:
+            return {"ran": True, "passed": False, "command": cmd, "exit_code": -1, "output": "Test command cancelled by user."}
+        if timed_out:
+            return {"ran": True, "passed": False, "command": cmd, "exit_code": 124, "output": f"Test command timed out ({timeout}s)."}
         return {
             "ran": True,
-            "passed": res.returncode == 0,
+            "passed": rc == 0,
             "command": cmd,
-            "exit_code": res.returncode,
+            "exit_code": rc,
             "output": out[-3500:],
         }
-    except subprocess.TimeoutExpired:
-        return {"ran": True, "passed": False, "command": cmd, "exit_code": 124, "output": f"Test command timed out ({timeout}s)."}
     except Exception as exc:
         return {"ran": True, "passed": False, "command": cmd, "exit_code": 1, "output": str(exc)}
 
@@ -403,28 +491,153 @@ def compact_conversation(
                 compacted.append({**m, "content": summary})
                 did_compact = True
                 continue
+        if i < cutoff_idx and m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list):
+            new_tcs: list[dict[str, Any]] = []
+            tc_changed = False
+            for tc in m["tool_calls"]:
+                fn = tc.get("function") if isinstance(tc, dict) else None
+                raw_args = fn.get("arguments") if isinstance(fn, dict) else None
+                if isinstance(raw_args, str) and len(raw_args) > 900:
+                    try:
+                        parsed = json.loads(raw_args)
+                        if isinstance(parsed, dict) and "content" in parsed and len(str(parsed["content"])) > 500:
+                            parsed["content"] = f"[Compacted {len(str(parsed['content']))} chars]"
+                            new_tcs.append({**tc, "function": {**fn, "arguments": json.dumps(parsed, ensure_ascii=False)}})
+                            tc_changed = True
+                            continue
+                    except Exception:
+                        pass
+                new_tcs.append(tc)
+            if tc_changed:
+                compacted.append({**m, "tool_calls": new_tcs})
+                did_compact = True
+                continue
         compacted.append(m)
     return compacted, did_compact
 
 
+def _extract_balanced_json_objects(text: str) -> list[str]:
+    """Extract balanced `{...}` JSON objects safely (handles nested braces & strings)."""
+    objs: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        if text[i] != "{":
+            i += 1
+            continue
+        depth = 0
+        in_str = False
+        esc = False
+        start = i
+        j = i
+        while j < n:
+            ch = text[j]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        objs.append(text[start:j + 1])
+                        i = j + 1
+                        break
+            j += 1
+        else:
+            break
+        if depth != 0:
+            i += 1
+    return objs
+
+
 def _extract_fallback_tool_calls(text: str, step: int, allowed: set[str] | None = None) -> list[dict[str, Any]]:
-    """Parse JSON tool calls emitted in content by models without native OpenAI tool_calls (e.g. Qwen2.5)."""
+    """
+    Parse fallback tool calls emitted as text when a model omits structured `tool_calls`:
+      - `<tool_call>{...}</tool_call>` (balanced JSON, supports nested braces & Llama `parameters` alias)
+      - Qwen3 XML `<function=name><parameter=k>v</parameter></function>`
+      - Fenced ```json {...} ``` blocks or bare JSON tool call objects
+    """
     valid_names = allowed if allowed is not None else KNOWN_TOOL_NAMES
     found: list[dict[str, Any]] = []
-    candidates = re.findall(r"```(?:json)?\s*\n(\{[\s\S]*?\})\s*```", text)
-    if not candidates and text.strip().startswith("{") and text.strip().endswith("}"):
-        candidates = [text.strip()]
-    for idx, raw in enumerate(candidates):
-        try:
-            obj = json.loads(raw)
-        except Exception:
-            continue
-        if isinstance(obj, dict) and obj.get("name") in valid_names and isinstance(obj.get("arguments"), dict):
+
+    def _try_add(obj: Any) -> None:
+        if not isinstance(obj, dict):
+            return
+        name = obj.get("name")
+        args = obj.get("arguments")
+        if args is None and isinstance(obj.get("parameters"), dict):
+            args = obj["parameters"]
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except Exception:
+                return
+        if name in valid_names and isinstance(args, dict):
             found.append({
-                "id": f"fb_{step}_{idx}",
+                "id": f"fb_{step}_{len(found)}",
                 "type": "function",
-                "function": {"name": obj["name"], "arguments": json.dumps(obj["arguments"], ensure_ascii=False)},
+                "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
             })
+
+    def _coerce_xml_val(key: str, raw_val: str) -> Any:
+        val = raw_val.strip("\n")
+        if key in {"start_line", "end_line", "max_files", "timeout"} and val.strip().isdigit():
+            return int(val.strip())
+        if key in {"staged", "exact"} and val.strip().lower() in ("true", "false"):
+            return val.strip().lower() == "true"
+        return val
+
+    # 1) <tool_call>...</tool_call>
+    for blk in re.findall(r"<tool_call>([\s\S]*?)</tool_call>", text):
+        fn_m = re.search(r"<function=([A-Za-z0-9_]+)>([\s\S]*?)</function>", blk)
+        if fn_m and fn_m.group(1) in valid_names:
+            args_dict = {
+                pm.group(1): _coerce_xml_val(pm.group(1), pm.group(2))
+                for pm in re.finditer(r"<parameter=([A-Za-z0-9_]+)>([\s\S]*?)</parameter>", fn_m.group(2))
+            }
+            _try_add({"name": fn_m.group(1), "arguments": args_dict})
+            continue
+        for raw in _extract_balanced_json_objects(blk):
+            try:
+                _try_add(json.loads(raw))
+            except Exception:
+                continue
+
+    # 2) Bare Qwen3 XML
+    if not found:
+        for fn_m in re.finditer(r"<function=([A-Za-z0-9_]+)>([\s\S]*?)</function>", text):
+            if fn_m.group(1) in valid_names:
+                args_dict = {
+                    pm.group(1): _coerce_xml_val(pm.group(1), pm.group(2))
+                    for pm in re.finditer(r"<parameter=([A-Za-z0-9_]+)>([\s\S]*?)</parameter>", fn_m.group(2))
+                }
+                _try_add({"name": fn_m.group(1), "arguments": args_dict})
+
+    # 3) Fenced ```json ... ``` blocks
+    if not found:
+        for fence in re.findall(r"```(?:json)?\s*\n([\s\S]*?)```", text):
+            for raw in _extract_balanced_json_objects(fence):
+                try:
+                    _try_add(json.loads(raw))
+                except Exception:
+                    continue
+
+    # 4) Bare JSON tool-call objects
+    if not found:
+        for raw in _extract_balanced_json_objects(text):
+            try:
+                _try_add(json.loads(raw))
+            except Exception:
+                continue
+
     return found
 
 
@@ -438,15 +651,99 @@ _DANGEROUS_CMD_PATTERNS = [
 ]
 
 
+def _deobfuscate_shell_cmd(cmd: str) -> str:
+    """Normalize PowerShell backtick escapes & quote-splitting before safety checks."""
+    s = re.sub(r"`([A-Za-z0-9_\-/])", r"\1", cmd or "")
+    s = re.sub(r"\s+", " ", s)
+    return s
+
+
 def is_dangerous_command(cmd: str) -> str | None:
     """Return matched safety reason if an agent terminal command is destructive, else None."""
-    for pat in _DANGEROUS_CMD_PATTERNS:
-        if pat.search(cmd or ""):
-            return f"Security block: destructive command cannot be auto-run by the agent (`{pat.pattern[:48]}`). Ask the user to run it manually in the terminal."
+    norm = _deobfuscate_shell_cmd(cmd)
+    for cand in (cmd or "", norm):
+        for pat in _DANGEROUS_CMD_PATTERNS:
+            if pat.search(cand):
+                return f"Security block: destructive command cannot be auto-run by the agent (`{pat.pattern[:48]}`). Ask the user to run it manually in the terminal."
     return None
 
 
-def execute_tool(ws: Workspace, name: str, args: dict[str, Any], *, compact_budget: bool = False) -> tuple[str, dict[str, Any] | None]:
+def _apply_fuzzy_edit(old_text: str, target: str, replacement: str) -> tuple[str | None, str]:
+    """
+    3-tier local-LLM-friendly edit matcher:
+      1) Exact substring match (must be unique)
+      2) Trailing-whitespace-normalized line-block match
+      3) Leading/trailing-whitespace-normalized block match (preserves file's original indentation)
+    Returns (new_content_or_None, mode_or_error_reason).
+    """
+    if not target:
+        return None, "Empty target text."
+    c = old_text.count(target)
+    if c == 1:
+        return old_text.replace(target, replacement, 1), "exact"
+    if c > 1:
+        return None, f"Ambiguous edit — target appears {c} times. Include 1-2 surrounding lines."
+
+    old_lines = old_text.splitlines(keepends=True)
+    tgt_lines = target.splitlines()
+    rep_lines = replacement.splitlines()
+    if not tgt_lines:
+        return None, "Empty target text."
+    n_tgt = len(tgt_lines)
+
+    # Tier 2: trailing whitespace normalized
+    tgt_r = [ln.rstrip() for ln in tgt_lines]
+    old_r = [ln.rstrip("\r\n").rstrip() for ln in old_lines]
+    hits_r = [i for i in range(len(old_r) - n_tgt + 1) if old_r[i:i + n_tgt] == tgt_r]
+    if len(hits_r) == 1:
+        idx = hits_r[0]
+        eol = "\n" if old_lines[idx].endswith("\n") else ""
+        new_block = [ln + "\n" for ln in rep_lines[:-1]] + ([rep_lines[-1] + eol] if rep_lines else [])
+        return "".join(old_lines[:idx] + new_block + old_lines[idx + n_tgt:]), "fuzzy-rstrip"
+    if len(hits_r) > 1:
+        return None, f"Ambiguous edit — fuzzy match appears {len(hits_r)} times. Include more context."
+
+    # Tier 3: stripped line-block match (re-indents replacement to match file's base indent)
+    tgt_s = [ln.strip() for ln in tgt_lines]
+    if any(tgt_s):
+        old_s = [ln.strip() for ln in old_lines]
+        hits_s = [i for i in range(len(old_s) - n_tgt + 1) if old_s[i:i + n_tgt] == tgt_s]
+        if len(hits_s) == 1:
+            idx = hits_s[0]
+            file_indent = ""
+            tgt_indent = ""
+            for k in range(n_tgt):
+                if tgt_lines[k].strip():
+                    file_indent = old_lines[idx + k][:len(old_lines[idx + k]) - len(old_lines[idx + k].lstrip())]
+                    tgt_indent = tgt_lines[k][:len(tgt_lines[k]) - len(tgt_lines[k].lstrip())]
+                    break
+            adjusted: list[str] = []
+            for ln in rep_lines:
+                if not ln.strip():
+                    adjusted.append("")
+                elif tgt_indent and ln.startswith(tgt_indent):
+                    adjusted.append(file_indent + ln[len(tgt_indent):])
+                elif not tgt_indent:
+                    adjusted.append(file_indent + ln)
+                else:
+                    adjusted.append(file_indent + ln.lstrip() if file_indent else ln)
+            eol = "\n" if old_lines[idx + n_tgt - 1].endswith("\n") else ""
+            new_block = [ln + "\n" for ln in adjusted[:-1]] + ([adjusted[-1] + eol] if adjusted else [])
+            return "".join(old_lines[:idx] + new_block + old_lines[idx + n_tgt:]), "fuzzy-indent"
+        if len(hits_s) > 1:
+            return None, f"Ambiguous edit — indent-insensitive match appears {len(hits_s)} times. Include more context."
+
+    return None, "Target text not found. Read the file first and copy exact lines."
+
+
+def execute_tool(
+    ws: Workspace,
+    name: str,
+    args: dict[str, Any],
+    *,
+    compact_budget: bool = False,
+    cancel_event: threading.Event | None = None,
+) -> tuple[str, dict[str, Any] | None]:
     """Execute one workspace tool safely. Returns (result_text, change_info_or_None)."""
     try:
         if name == "project_overview":
@@ -530,23 +827,20 @@ def execute_tool(ws: Workspace, name: str, args: dict[str, Any], *, compact_budg
 
         if name == "edit_file":
             rel = str(args.get("path") or "")
-            target = str(args.get("target") or "").replace("\r\n", "\n")
-            replacement = str(args.get("replacement") or "").replace("\r\n", "\n")
+            raw_target = args.get("target") if "target" in args else (args.get("old_text") if "old_text" in args else args.get("old_string"))
+            raw_repl = args.get("replacement") if "replacement" in args else (args.get("new_text") if "new_text" in args else args.get("new_string"))
+            target = str(raw_target or "").replace("\r\n", "\n")
+            replacement = str(raw_repl or "").replace("\r\n", "\n")
             data = ws.read_file(rel)
-            if not target or target not in data["content"]:
-                return f"ERROR: Target text not found in {rel}. Read the file first.", None
-            occurrences = data["content"].count(target)
-            if occurrences > 1:
-                return (
-                    f"ERROR: Ambiguous edit — target appears {occurrences} times in {rel}. "
-                    "Include 1-2 surrounding lines so the target is unique."
-                ), None
-            new_content = data["content"].replace(target, replacement, 1)
+            new_content, match_info = _apply_fuzzy_edit(data["content"], target, replacement)
+            if new_content is None:
+                return f"ERROR: {match_info} ({rel})", None
             res = ws.write_file_with_diff(rel, new_content)
             syn_msg, diags = _format_syntax_feedback(res["path"], new_content)
             if diags:
                 res["diagnostics"] = diags
-            return f"OK: Edited {res['path']} (+{res['added']}/-{res['removed']}).{syn_msg}", res
+            match_tag = f" [{match_info}]" if match_info != "exact" else ""
+            return f"OK: Edited {res['path']}{match_tag} (+{res['added']}/-{res['removed']}).{syn_msg}", res
 
         if name == "write_file":
             rel = str(args.get("path") or "")
@@ -569,31 +863,12 @@ def execute_tool(ws: Workspace, name: str, args: dict[str, Any], *, compact_budg
             danger = is_dangerous_command(cmd)
             if danger:
                 return f"ERROR: {danger}", None
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            env = _build_ws_env(ws)
-            env["PYTHONIOENCODING"] = "utf-8"
-            ps_cmd = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + cmd
-            proc = subprocess.Popen(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                cwd=str(ws.root),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=flags,
-            )
-            try:
-                out, _ = proc.communicate(timeout=45)
-            except subprocess.TimeoutExpired:
-                if os.name == "nt":
-                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, creationflags=flags)
-                else:
-                    proc.kill()
+            rc, out, timed_out, cancelled = _run_cancellable_shell(ws, cmd, timeout=45, cancel_event=cancel_event)
+            if cancelled:
+                return "ERROR: Command cancelled by user.", None
+            if timed_out:
                 return "ERROR: Command timed out after 45s (process tree terminated).", None
-            return f"exit_code={proc.returncode}\n{(out or '').strip()[:5000]}", None
+            return f"exit_code={rc}\n{out[:5000]}", None
 
         return f"ERROR: Unknown tool {name}", None
     except Exception as exc:
@@ -655,12 +930,17 @@ def run_agent_stream(
     test_cmd: str | None = None,
     max_heal_rounds: int = 2,
     cancel_event: threading.Event | None = None,
+    approval_policy: str = "auto",
+    approval_fn: Any | None = None,
+    veliq: VeliqBridge | None = None,
 ) -> Iterator[dict[str, Any]]:
     """
     Generator yielding structured IDE events:
       {"type": "status", "text": "..."}
       {"type": "metrics", "step": int, "max_steps": int, "est_ctx_tokens": int, "ctx_limit": int, "compacted": bool}
       {"type": "tool", "name": "...", "args": {...}}
+      {"type": "approval_required", "approval_id": "...", "tool": "...", "title": "...", "command": "..."}
+      {"type": "approval_resolved", "approval_id": "...", "approved": bool, "source": "..."}
       {"type": "tool_result", "name": "...", "summary": "..."}
       {"type": "file_changed", "path": "...", "added": N, "removed": M, "undo_id": "...", "diff": "...", "deleted": bool}
       {"type": "plan_ready", "plan": "..."}
@@ -671,6 +951,9 @@ def run_agent_stream(
       {"type": "error", "error": "..."}
     """
     url = f"http://{arbiter.llm_host}:{arbiter.llm_port}/v1/chat/completions"
+    if veliq is not None:
+        veliq.set_workspace(str(ws.root))
+        veliq.set_status("working", f"{mode.capitalize()} ({arbiter.coding_model})")
     at_context = extract_at_file_context(ws, user_messages)
     project_rules = load_project_rules(ws)
     plan_ctx = int((arbiter.coding_plan or {}).get("ctx_size") or 0)
@@ -714,25 +997,44 @@ def run_agent_stream(
         full = [prefill] if prefill else []
         if prefill:
             yield {"type": "delta", "content": prefill}
-        with urllib.request.urlopen(req, timeout=360) as resp:
-            for raw in resp:
-                if cancel_event is not None and cancel_event.is_set():
-                    yield {"type": "status", "text": "Cancelled."}
-                    yield {"type": "done", "full_text": "".join(full)}
-                    return
-                ln = raw.decode("utf-8", errors="replace").strip()
-                if not ln.startswith("data:"):
-                    continue
-                ds = ln[5:].strip()
-                if not ds or ds == "[DONE]":
-                    continue
-                ev = json.loads(ds)
-                ch = ev.get("choices") or []
-                if ch:
-                    tok = (ch[0].get("delta") or {}).get("content")
-                    if tok:
-                        full.append(tok)
-                        yield {"type": "delta", "content": tok}
+        try:
+            with urllib.request.urlopen(req, timeout=360) as resp:
+                for raw in resp:
+                    if cancel_event is not None and cancel_event.is_set():
+                        if veliq is not None:
+                            veliq.set_status("idle", "Cancelled")
+                        yield {"type": "status", "text": "Cancelled."}
+                        yield {"type": "done", "full_text": "".join(full)}
+                        return
+                    ln = raw.decode("utf-8", errors="replace").strip()
+                    if not ln.startswith("data:"):
+                        continue
+                    ds = ln[5:].strip()
+                    if not ds or ds == "[DONE]":
+                        continue
+                    try:
+                        ev = json.loads(ds)
+                    except json.JSONDecodeError:
+                        continue
+                    ch = ev.get("choices") or []
+                    if ch:
+                        tok = (ch[0].get("delta") or {}).get("content")
+                        if tok:
+                            full.append(tok)
+                            yield {"type": "delta", "content": tok}
+        except urllib.error.HTTPError as exc:
+            body = ""
+            try:
+                body = exc.read().decode("utf-8", errors="replace").strip()[:240]
+            except Exception:
+                pass
+            err_msg = f"HTTP {exc.code} {exc.reason}" + (f": {body}" if body else "")
+            if veliq is not None:
+                veliq.set_status("error", err_msg[:80])
+            yield {"type": "error", "error": err_msg}
+            return
+        if veliq is not None:
+            veliq.set_status("done", "Fast answer complete")
         yield {"type": "done", "full_text": "".join(full)}
         return
 
@@ -797,6 +1099,8 @@ def run_agent_stream(
 
     while step < effective_steps + 1:
         if cancel_event is not None and cancel_event.is_set():
+            if veliq is not None:
+                veliq.set_status("idle", "Cancelled")
             yield {"type": "status", "text": "Cancelled."}
             cp = _emit_checkpoint()
             if cp:
@@ -808,13 +1112,15 @@ def run_agent_stream(
         est_toks = estimate_context_tokens(conv)
         force_final = (step > effective_steps) or (step >= 3 and est_toks >= int(ctx_limit * 0.78))
         if force_final:
-            conv.append({
+            req_messages = list(conv) + [{
                 "role": "user",
                 "content": (
                     "Inspection steps are complete. Do not call any more tools; write your clear, concrete final "
                     "report/answer grounded in the real files and lines you read, in the user's language."
                 ),
-            })
+            }]
+        else:
+            req_messages = conv
         yield {
             "type": "metrics",
             "step": min(step, effective_steps),
@@ -833,7 +1139,7 @@ def run_agent_stream(
                 step_sampling["reasoning_budget"] = min(int(step_sampling["reasoning_budget"]), 768)
         payload: dict[str, Any] = {
             "model": arbiter.coding_model,
-            "messages": conv,
+            "messages": req_messages,
             # Keep `tools` identical on force_final to preserve 100% KV-cache prefix (tool_choice='none' blocks tool calls)
             "tools": tools_spec,
             "tool_choice": "none" if force_final else "auto",
@@ -844,51 +1150,80 @@ def run_agent_stream(
         req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"})
         step_content: list[str] = []
         tool_calls_map: dict[int, dict[str, Any]] = {}
+        tc_id_to_idx: dict[str, int] = {}
         r_toks = 0
 
-        with urllib.request.urlopen(req, timeout=360) as resp:
-            for raw in resp:
-                if cancel_event is not None and cancel_event.is_set():
-                    yield {"type": "status", "text": "Cancelled."}
-                    cp = _emit_checkpoint()
-                    if cp:
-                        yield cp
-                    yield {"type": "done", "full_text": "".join(final_chunks)}
-                    return
-                ln = raw.decode("utf-8", errors="replace").strip()
-                if not ln.startswith("data:"):
-                    continue
-                ds = ln[5:].strip()
-                if not ds or ds == "[DONE]":
-                    continue
-                ev = json.loads(ds)
-                ch = ev.get("choices") or []
-                if not ch:
-                    continue
-                delta = ch[0].get("delta") or {}
-                if delta.get("reasoning_content"):
-                    r_toks += 1
-                    if r_toks % 15 == 1:
-                        yield {"type": "status", "text": f"{phase_lbl} (step {step}/{effective_steps} · {r_toks} tok)..."}
-                if delta.get("content"):
-                    step_content.append(delta["content"])
-                    final_chunks.append(delta["content"])
-                    yield {"type": "delta", "content": delta["content"]}
-                for tc in delta.get("tool_calls") or []:
-                    idx = int(tc.get("index", 0))
-                    entry = tool_calls_map.setdefault(
-                        idx,
-                        {"id": tc.get("id") or f"call_{step}_{idx}", "type": "function", "function": {"name": "", "arguments": ""}},
-                    )
-                    if tc.get("id"):
-                        entry["id"] = tc["id"]
-                    fn = tc.get("function") or {}
-                    if fn.get("name"):
-                        entry["function"]["name"] += fn["name"]
-                    if fn.get("arguments"):
-                        entry["function"]["arguments"] += fn["arguments"]
+        try:
+            with urllib.request.urlopen(req, timeout=360) as resp:
+                for raw in resp:
+                    if cancel_event is not None and cancel_event.is_set():
+                        if veliq is not None:
+                            veliq.set_status("idle", "Cancelled")
+                        yield {"type": "status", "text": "Cancelled."}
+                        cp = _emit_checkpoint()
+                        if cp:
+                            yield cp
+                        yield {"type": "done", "full_text": "".join(final_chunks)}
+                        return
+                    ln = raw.decode("utf-8", errors="replace").strip()
+                    if not ln.startswith("data:"):
+                        continue
+                    ds = ln[5:].strip()
+                    if not ds or ds == "[DONE]":
+                        continue
+                    try:
+                        ev = json.loads(ds)
+                    except json.JSONDecodeError:
+                        continue
+                    ch = ev.get("choices") or []
+                    if not ch:
+                        continue
+                    delta = ch[0].get("delta") or {}
+                    if delta.get("reasoning_content"):
+                        r_toks += 1
+                        if r_toks % 15 == 1:
+                            yield {"type": "status", "text": f"{phase_lbl} (step {step}/{effective_steps} · {r_toks} tok)..."}
+                    if delta.get("content"):
+                        step_content.append(delta["content"])
+                        final_chunks.append(delta["content"])
+                        yield {"type": "delta", "content": delta["content"]}
+                    for tc in delta.get("tool_calls") or []:
+                        if "index" in tc and tc["index"] is not None:
+                            idx = int(tc["index"])
+                        elif tc.get("id") and tc["id"] in tc_id_to_idx:
+                            idx = tc_id_to_idx[tc["id"]]
+                        elif tc.get("id"):
+                            idx = len(tool_calls_map)
+                            tc_id_to_idx[tc["id"]] = idx
+                        else:
+                            idx = max(tool_calls_map.keys(), default=0)
+                        entry = tool_calls_map.setdefault(
+                            idx,
+                            {"id": tc.get("id") or f"call_{step}_{idx}", "type": "function", "function": {"name": "", "arguments": ""}},
+                        )
+                        if tc.get("id"):
+                            entry["id"] = tc["id"]
+                            tc_id_to_idx[tc["id"]] = idx
+                        fn = tc.get("function") or {}
+                        if fn.get("name"):
+                            entry["function"]["name"] += fn["name"]
+                        if fn.get("arguments"):
+                            entry["function"]["arguments"] += fn["arguments"]
+        except urllib.error.HTTPError as exc:
+            body = ""
+            try:
+                body = exc.read().decode("utf-8", errors="replace").strip()[:240]
+            except Exception:
+                pass
+            err_msg = f"HTTP {exc.code} {exc.reason}" + (f": {body}" if body else "")
+            if veliq is not None:
+                veliq.set_status("error", err_msg[:80])
+            yield {"type": "error", "error": err_msg}
+            return
 
         if force_final:
+            if veliq is not None:
+                veliq.set_status("done", f"{len(turn_touched_files)} edits · step {step}")
             if is_plan_mode:
                 plan_txt = "".join(final_chunks).strip()
                 yield {"type": "plan_ready", "plan": plan_txt}
@@ -905,6 +1240,8 @@ def run_agent_stream(
             if not fb_calls:
                 # Plan Mode finishes with an interactive Approval Card
                 if is_plan_mode:
+                    if veliq is not None:
+                        veliq.set_status("done", "Plan ready")
                     plan_txt = "".join(final_chunks).strip()
                     yield {"type": "plan_ready", "plan": plan_txt}
                     yield {"type": "done", "full_text": plan_txt}
@@ -913,8 +1250,10 @@ def run_agent_stream(
                 # Agent Mode Auto-Verify & Self-Heal Loop!
                 if auto_verify and modified_files:
                     heal_round += 1
+                    if veliq is not None:
+                        veliq.set_status("working", f"Running tests (round {heal_round})")
                     yield {"type": "status", "text": f"Running auto-tests (round {heal_round})..."}
-                    vres = run_workspace_tests(ws, custom_cmd=test_cmd)
+                    vres = run_workspace_tests(ws, custom_cmd=test_cmd, cancel_event=cancel_event)
                     if vres["ran"]:
                         yield {
                             "type": "verify",
@@ -924,7 +1263,7 @@ def run_agent_stream(
                             "output": vres["output"],
                             "round": heal_round,
                         }
-                        if not vres["passed"] and heal_round <= max_heal_rounds:
+                        if not vres["passed"] and heal_round <= max_heal_rounds and not (cancel_event and cancel_event.is_set()):
                             conv.append({"role": "assistant", "content": "".join(step_content)})
                             conv.append({
                                 "role": "user",
@@ -939,6 +1278,8 @@ def run_agent_stream(
                             yield {"type": "status", "text": f"Tests failed — agent self-healing (round {heal_round}/{max_heal_rounds})..."}
                             continue
 
+                if veliq is not None:
+                    veliq.set_status("done", f"{len(turn_touched_files)} edits")
                 cp = _emit_checkpoint()
                 if cp:
                     yield cp
@@ -958,11 +1299,15 @@ def run_agent_stream(
         per_call_cap = max(2200, step_char_budget // n_calls) if n_calls > 1 else 0
 
         for tc in tool_calls:
+            if cancel_event is not None and cancel_event.is_set():
+                break
             fn_name = tc["function"]["name"]
             raw_args = tc["function"]["arguments"]
             parse_err = None
             try:
                 parsed_args = json.loads(raw_args) if raw_args else {}
+                if not isinstance(parsed_args, dict):
+                    raise ValueError("Tool arguments must be a JSON object")
             except Exception as exc:
                 parsed_args = {}
                 parse_err = str(exc)
@@ -974,8 +1319,15 @@ def run_agent_stream(
                 and recent_call_sigs[-1] == sig
                 and recent_call_sigs[-2] == sig
             )
+            is_osc_loop = (
+                not parse_err
+                and len(recent_call_sigs) >= 4
+                and recent_call_sigs[-2] == sig
+                and recent_call_sigs[-4] == sig
+                and recent_call_sigs[-1] == recent_call_sigs[-3]
+            )
             recent_call_sigs.append(sig)
-            if len(recent_call_sigs) > 6:
+            if len(recent_call_sigs) > 8:
                 recent_call_sigs.pop(0)
 
             if parse_err:
@@ -984,20 +1336,59 @@ def run_agent_stream(
             elif is_plan_mode and fn_name not in READONLY_TOOL_NAMES:
                 result_text = f"ERROR: '{fn_name}' is blocked in Plan Mode. Use read-only tools only."
                 change_info = None
-            elif is_dup_loop:
+            elif is_dup_loop or is_osc_loop:
+                kind_lbl = "Repeated identical call" if is_dup_loop else "Repeated identical call (oscillating loop)"
                 result_text = (
-                    f"ERROR: Repeated identical call to '{fn_name}' detected 3 times in a row. "
+                    f"ERROR: {kind_lbl} to '{fn_name}' detected. "
                     "Do not repeat the same call; use the information already gathered, try another tool, or finish."
                 )
                 change_info = None
             else:
                 yield {"type": "tool", "name": fn_name, "args": parsed_args}
-                result_text, change_info = execute_tool(ws, fn_name, parsed_args, compact_budget=compact_budget)
-                if per_call_cap and fn_name in READONLY_TOOL_NAMES and len(result_text) > per_call_cap:
-                    result_text = (
-                        result_text[:per_call_cap].rstrip()
-                        + "\n... [trimmed for parallel step budget; call read_file(start_line, end_line) for more]"
+                needs_approval = (
+                    approval_policy == "ask"
+                    and approval_fn is not None
+                    and fn_name in ("run_terminal", "delete_file")
+                )
+                approved = True
+                if needs_approval:
+                    aid = f"apr_{uuid.uuid4().hex[:8]}"
+                    detail = str(parsed_args.get("command") or parsed_args.get("path") or "")
+                    title = f"PicoStudio: {fn_name}"
+                    if veliq is not None:
+                        veliq.set_status("needs_approval", f"{fn_name}: {detail[:56]}")
+                    yield {
+                        "type": "approval_required",
+                        "approval_id": aid,
+                        "tool": fn_name,
+                        "title": title,
+                        "command": detail,
+                    }
+                    approved, src = approval_fn(aid, fn_name, title, detail, cancel_event)
+                    yield {
+                        "type": "approval_resolved",
+                        "approval_id": aid,
+                        "approved": bool(approved),
+                        "source": src,
+                    }
+                    if veliq is not None:
+                        veliq.set_status("working", f"{fn_name} ({'approved' if approved else 'denied'})")
+                elif veliq is not None:
+                    hint = str(parsed_args.get("path") or parsed_args.get("command") or parsed_args.get("query") or "")[:48]
+                    veliq.set_status("working", f"{fn_name}({hint})" if hint else fn_name)
+
+                if not approved:
+                    result_text = f"ERROR: User denied execution of '{fn_name}'. Do not repeat it; adjust your approach or ask the user."
+                    change_info = None
+                else:
+                    result_text, change_info = execute_tool(
+                        ws, fn_name, parsed_args, compact_budget=compact_budget, cancel_event=cancel_event
                     )
+                    if per_call_cap and fn_name in READONLY_TOOL_NAMES and len(result_text) > per_call_cap:
+                        result_text = (
+                            result_text[:per_call_cap].rstrip()
+                            + "\n... [trimmed for parallel step budget; call read_file(start_line, end_line) for more]"
+                        )
 
             if change_info:
                 modified_files.append(change_info["path"])
@@ -1023,6 +1414,8 @@ def run_agent_stream(
                 "content": result_text,
             })
 
+    if veliq is not None:
+        veliq.set_status("done", f"{len(turn_touched_files)} edits")
     if is_plan_mode:
         plan_txt = "".join(final_chunks).strip()
         yield {"type": "plan_ready", "plan": plan_txt}

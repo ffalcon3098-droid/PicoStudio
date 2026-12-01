@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import pathlib
+import threading
 import time
 import uuid
 from typing import Any
@@ -21,6 +23,7 @@ class ChatSessionStore:
     def __init__(self, base_dir: str | pathlib.Path) -> None:
         self.base_dir = pathlib.Path(base_dir).resolve()
         self.base_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
 
     def _project_dir(self, project_root: str | pathlib.Path) -> pathlib.Path:
         norm = str(pathlib.Path(project_root).resolve()).lower()
@@ -80,7 +83,13 @@ class ChatSessionStore:
                 content = str(content or "")
             if role == "user" and not auto_title and content.strip():
                 auto_title = content.strip().splitlines()[0][:56]
-            clean_msgs.append({"role": role, "content": content[:12000]})
+            item: dict[str, Any] = {"role": role, "content": content[:16000]}
+            if isinstance(m.get("events"), list) and m["events"]:
+                # Preserve compact tool/diff card summaries so refreshing never erases agent work
+                item["events"] = m["events"][-40:]
+            if isinstance(m.get("stats"), dict):
+                item["stats"] = m["stats"]
+            clean_msgs.append(item)
 
         rec = {
             "id": sid,
@@ -89,8 +98,13 @@ class ChatSessionStore:
             "updated_at": time.time(),
             "messages": clean_msgs,
         }
-        fp = self._project_dir(project_root) / f"{sid}.json"
-        fp.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
+        pdir = self._project_dir(project_root)
+        fp = pdir / f"{sid}.json"
+        tmp = pdir / f".{sid}.{uuid.uuid4().hex[:6]}.tmp"
+        payload = json.dumps(rec, ensure_ascii=False, indent=2)
+        with self._lock:
+            tmp.write_text(payload, encoding="utf-8")
+            os.replace(tmp, fp)
         return {"id": sid, "title": rec["title"], "updated_at": rec["updated_at"], "count": len(clean_msgs)}
 
     def delete_session(self, project_root: str | pathlib.Path, session_id: str) -> bool:
